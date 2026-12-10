@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<title>{{ title }}</title>
+	<link rel="stylesheet" href="{{ print_css }}">
+	<style>{{ report_css }}
+		.soa-section-title { font-weight: bold; margin: 10px 0 3px; page-break-after: avoid; }
+		.print-format tr { page-break-inside: avoid; }
+		.print-format thead { display: table-header-group; }
+	</style>
+</head>
+<body>
+<div class="print-format-gutter">
+	<div id="footer-html" class="visible-pdf">
+		{% if letter_head and letter_head.footer %}
+		<div class="letter-head-footer">{{ letter_head.footer }}</div>
+		{% endif %}
+		<p class="text-center small page-number visible-pdf">
+			Page <span class="page"></span> of <span class="topage"></span>
+		</p>
+	</div>
+
+	<div class="print-format">
+		{% if letter_head and letter_head.content %}
+		<div id="header-html" class="hidden-pdf">
+			<div class="letter-head">{{ letter_head.content }}</div>
+		</div>
+		{% endif %}
+
+		<h2 class="text-center" style="margin: 0; font-weight: bold;">{{ title }}</h2>
+		<h4 class="text-center">{{ customer_name }}</h4>
+
+		{# Ageing summary by project, then totals - same as the report's print format #}
+		<table class="table table-bordered table-condensed">
+			<colgroup>
+				<col style="width: 24%;"><col style="width: 12%;"><col style="width: 12%;"><col style="width: 12%;">
+				<col style="width: 12%;"><col style="width: 12%;"><col style="width: 16%;">
+			</colgroup>
+			<thead>
+				<tr>
+					<th></th>
+					{% for b in buckets %}<th class="text-right">{{ b }}</th>{% endfor %}
+					<th class="text-right">Total</th>
+				</tr>
+			</thead>
+			<tbody>
+				{% for s in summary %}
+				<tr>
+					<td>{{ s.project }}</td>
+					{% for v in s.vals %}<td class="text-right">{{ v }}</td>{% endfor %}
+					<td class="text-right"><b>{{ s.total }}</b></td>
+				</tr>
+				{% endfor %}
+				<tr class="cvs-footer">
+					<th class="text-left">Total Outstanding</th>
+					{% for v in grand.vals %}<th class="text-right">{{ v }}</th>{% endfor %}
+					<th class="text-right">{{ grand.total }}</th>
+				</tr>
+				<tr>
+					<td>PDC/LC in Hand</td>
+					<td colspan="5"></td>
+					<td class="text-right">{{ grand.pdc }}</td>
+				</tr>
+				<tr class="cvs-footer">
+					<th class="text-left">Remaining Balance</th>
+					<th colspan="5"></th>
+					<th class="text-right">{{ grand.remaining }}</th>
+				</tr>
+			</tbody>
+		</table>
+
+		{# One section per project #}
+		{% for sec in sections %}
+		<div class="soa-section-title">Project: {{ sec.project }}</div>
+		<table class="table table-bordered soa-wp{% if not has_pdc %} soa-nopdc{% endif %}">
+			<colgroup>
+				<col class="soa-c-date"><col class="soa-c-age"><col class="soa-c-ref"><col class="soa-c-amt">
+				<col class="soa-c-amt"><col class="soa-c-lpo">
+				{% if has_pdc %}<col class="soa-c-pdcref"><col class="soa-c-amt"><col class="soa-c-amt">{% endif %}
+			</colgroup>
+			<thead>
+				<tr>
+					<th>Date</th>
+					<th class="soa-nowrap" style="white-space: normal;">Age (Days)</th>
+					<th>Reference</th>
+					<th>Invoiced Amount</th>
+					<th>Outstanding Amount</th>
+					<th>Customer LPO No.</th>
+					{% if has_pdc %}<th>PDC/LC Ref</th><th>PDC/LC Amount</th><th>Remaining Balance</th>{% endif %}
+				</tr>
+			</thead>
+			<tbody>
+				{% for r in sec.rows %}
+				<tr>
+					<td class="soa-nowrap soa-date">{{ r.date }}</td>
+					<td class="soa-nowrap">{{ r.age }}</td>
+					<td class="soa-nowrap">{{ r.voucher_no }}</td>
+					<td class="soa-nowrap" style="text-align: right">{{ r.invoiced }}</td>
+					<td class="soa-nowrap" style="text-align: right">{{ r.outstanding }}</td>
+					<td class="soa-tight">{{ r.po_no }}</td>
+					{% if has_pdc %}
+					<td class="soa-tight">{{ r.future_ref }}</td>
+					<td class="soa-nowrap" style="text-align: right">{{ r.future_amount }}</td>
+					<td class="soa-nowrap" style="text-align: right">{{ r.remaining }}</td>
+					{% endif %}
+				</tr>
+				{% endfor %}
+				<tr class="cvs-footer">
+					<td></td><td></td>
+					<td style="text-align: right"><b>Project Total</b></td>
+					<td class="soa-nowrap" style="text-align: right"><b>{{ sec.inv }}</b></td>
+					<td class="soa-nowrap" style="text-align: right"><b>{{ sec.out }}</b></td>
+					<td></td>
+					{% if has_pdc %}
+					<td></td>
+					<td class="soa-nowrap" style="text-align: right"><b>{{ sec.pdc }}</b></td>
+					<td class="soa-nowrap" style="text-align: right"><b>{{ sec.rem }}</b></td>
+					{% endif %}
+				</tr>
+			</tbody>
+		</table>
+		{% endfor %}
+
+		<table class="table table-bordered soa-wp{% if not has_pdc %} soa-nopdc{% endif %}">
+			<colgroup>
+				<col class="soa-c-date"><col class="soa-c-age"><col class="soa-c-ref"><col class="soa-c-amt">
+				<col class="soa-c-amt"><col class="soa-c-lpo">
+				{% if has_pdc %}<col class="soa-c-pdcref"><col class="soa-c-amt"><col class="soa-c-amt">{% endif %}
+			</colgroup>
+			<tbody>
+				<tr class="cvs-footer">
+					<td></td><td></td>
+					<td style="text-align: right"><b>Total</b></td>
+					<td class="soa-nowrap" style="text-align: right"><b>{{ grand_rows.inv }}</b></td>
+					<td class="soa-nowrap" style="text-align: right"><b>{{ grand_rows.out }}</b></td>
+					<td></td>
+					{% if has_pdc %}
+					<td></td>
+					<td class="soa-nowrap" style="text-align: right"><b>{{ grand_rows.pdc }}</b></td>
+					<td class="soa-nowrap" style="text-align: right"><b>{{ grand_rows.rem }}</b></td>
+					{% endif %}
+				</tr>
+			</tbody>
+		</table>
+
+		<p class="text-right text-muted">Printed on {{ printed_on }}</p>
+	</div>
+</div>
+</body>
+</html>
