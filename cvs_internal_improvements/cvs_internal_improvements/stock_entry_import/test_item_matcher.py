@@ -112,13 +112,14 @@ class TestMatching(MatcherCase):
 	def test_ambiguous_match_is_not_high_confidence(self):
 		r = self.match("Coil GI JSW 0.8mm")
 		self.assertEqual(r["match_status"], "Multiple Matches")
-		self.assertEqual(r["item_code"], "")
+		self.assertIn(r["item_code"], {"C80-110", "C80-86"})  # best guess is filled in, flagged for review
 		self.assertLess(r["match_confidence"], m.REVIEW_THRESHOLD)
 		self.assertEqual(set(r["suggested_items"].split("\n")), {"C80-110", "C80-86"})
 
 	def test_missing_material_among_siblings_needs_a_choice(self):
 		r = self.match("Flange FR 20 mm", "m")
 		self.assertEqual(r["match_status"], "Multiple Matches")
+		self.assertEqual(r["item_code"], "FL-GI")  # galvanised is preferred when no material is printed
 
 	def test_only_candidate_with_unprinted_dimensions_needs_review(self):
 		# 0.65 thickness identifies one coil, but its width was never printed: unknown, not verified

@@ -439,9 +439,18 @@ def _match_description(description, uom):
 		close = [s for s in scored if top_score - s[0] <= CLOSE_CANDIDATE_MARGIN]
 		if len(close) > 1:
 			# Several Items fit equally: never show that as high confidence.
+			# The most likely one is filled in (never silently trusted: it stays flagged for review).
+			paper_material = bool(_MATERIALS & set(weights))
+			close.sort(key=lambda s: (
+				-s[0],
+				0 if paper_material or "gi" in s[1].tokens else 1,  # galvanised is the usual default material
+				1 if s[1].item.get("from_excel") else 0,  # an Item that exists in ERPNext beats an Excel-only one
+				len(s[1].tokens),
+			))
 			return _result(
-				None, "Multiple Matches", min(top_score, REVIEW_THRESHOLD - 1),
-				f"{len(close)} Items fit equally well (e.g. Brand or type not printed). Please select the correct one:",
+				close[0][1].item, "Multiple Matches", min(top_score, REVIEW_THRESHOLD - 1),
+				f"{len(close)} Items fit equally well (e.g. Brand or type not printed); the first was filled in. "
+				"Please check it, or select the correct one:",
 				[(e.item, "") for _, e, _ in close],
 			)
 		if top_score >= AUTO_SELECT_THRESHOLD:
