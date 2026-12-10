@@ -413,8 +413,22 @@ def _paper_weights(normalized, vocab, brands):
 
 
 def _match_description(description, uom):
+	"""The Excel item list has priority: it is searched first, and the whole Item master only when nothing
+	on that list fits."""
+	excel_codes = set(_excel_list()[0])
+	if excel_codes:
+		result = _match_entries(description, uom, excel_codes)
+		if result["item_code"]:
+			result["match_notes"] += " Matched from the Excel item list."
+			return result
+	return _match_entries(description, uom, None)
+
+
+def _match_entries(description, uom, only_codes):
 	normalized = normalize_description(description)
 	entries, vocab = _index()
+	if only_codes is not None:
+		entries = [e for e in entries if e.item.item_code in only_codes]
 	paper = _spec_tokens(description)
 	weights = _paper_weights(normalized, vocab, paper["brands"])
 	total = sum(weights.values())
