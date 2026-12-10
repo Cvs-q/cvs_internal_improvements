@@ -267,13 +267,16 @@ def folder_name(company, as_on_date):
 
 
 def ensure_folder(company, as_on_date):
-	from frappe.core.api.file import create_new_folder
-
+	"""Create Home/Statements of Account/<Company>/<date> if missing. Permissions were already
+	checked in process_soas, so the folder records are inserted directly (newer Frappe versions
+	permission-check frappe.core.api.file.create_new_folder, which fails inside the job)."""
 	parent = "Home"
 	for part in ["Statements of Account", _safe(company), str(as_on_date)]:
 		path = f"{parent}/{part}"
 		if not frappe.db.exists("File", path):
-			create_new_folder(part, parent)
+			frappe.get_doc(
+				{"doctype": "File", "file_name": part, "is_folder": 1, "folder": parent}
+			).insert(ignore_permissions=True, ignore_if_duplicate=True)
 		parent = path
 	return parent
 
