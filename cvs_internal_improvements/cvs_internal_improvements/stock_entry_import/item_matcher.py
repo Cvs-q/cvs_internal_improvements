@@ -14,10 +14,14 @@ Order of evidence:
    Saved aliases and Batch matches are re-checked against the printed description
    and flagged, never silently trusted, when they conflict.
 
-Only Item Codes that exist (and are enabled) in Item are ever returned.
+Items that exist only in the company's Excel item list (doc/Item List - Coils & Accessories.xlsx) and not
+yet in ERPNext are matched too, and so are that list's Batch -> Item pairs when a Batch is not in ERPNext.
+They are never trusted silently: the row is flagged so the Item can be created in ERPNext first.
+Otherwise only Item Codes that exist (and are enabled) in Item are returned.
 """
 
 import itertools
+import os
 import re
 from collections import defaultdict
 
@@ -223,6 +227,65 @@ def _entry(item, alt_uoms):
 	)
 
 
+EXCEL_ITEM_LIST = "Item List - Coils & Accessories.xlsx"
+_excel_cache = {}  # path -> (mtime, items, batches)
+
+
+def _excel_path():
+	return os.path.join(frappe.get_app_path("cvs_internal_improvements"), "..", "doc", EXCEL_ITEM_LIST)
+
+
+def _excel_list():
+	"""(items, batches) from the Excel item list: {item_code: item}, {BATCH ID (upper case): item_code}.
+	Empty when the file is missing or unreadable, so matching simply falls back to ERPNext alone."""
+	path = os.path.normpath(_excel_path())
+	try:
+		mtime = os.path.getmtime(path)
+	except OSError:
+		return {}, {}
+	cached = _excel_cache.get(path)
+	if cached and cached[0] == mtime:
+		return cached[1], cached[2]
+
+	items, batches = {}, {}
+	try:
+		import openpyxl
+
+		wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+		for ws in wb.worksheets:
+			rows = ws.iter_rows(values_only=True)
+			header = [str(c or "").strip().lower() for c in next(rows, [])]
+			col = {name: header.index(name) for name in ("item", "item name", "stock uom", "uom", "batch") if name in header}
+			if "item" not in col or "item name" not in col:
+				continue
+			for r in rows:
+				code = str(r[col["item"]]).strip() if r[col["item"]] is not None else ""
+				name = str(r[col["item name"]] or "").strip()
+				if not code or not name:
+					continue
+				uom = next((str(r[col[k]]).strip() for k in ("stock uom", "uom") if k in col and r[col[k]]), "")
+				items.setdefault(code, frappe._dict(
+					item_code=code, item_name=name, stock_uom=uom, brand=None, disabled=0, from_excel=True,
+				))
+				if "batch" in col and r[col["batch"]]:
+					batches.setdefault(str(r[col["batch"]]).strip().upper(), code)
+		wb.close()
+	except Exception:
+		frappe.log_error(title="CVS Stock Entry Import: could not read the Excel item list")
+		return {}, {}
+	_excel_cache[path] = (mtime, items, batches)
+	return items, batches
+
+
+def _excel_only_items():
+	"""Excel items that are not in the ERPNext Item master at all."""
+	items, _ = _excel_list()
+	if not items:
+		return []
+	known = set(frappe.get_all("Item", pluck="name", limit_page_length=0))
+	return [it for code, it in items.items() if code not in known]
+
+
 def _index():
 	if not hasattr(frappe.local, "cvs_item_index"):
 		alt_uoms = defaultdict(set)
@@ -232,6 +295,7 @@ def _index():
 			"Item", filters={"disabled": 0, "is_stock_item": 1}, fields=_item_fields(), limit_page_length=0
 		)
 		entries = [_entry(it, alt_uoms[it.item_code]) for it in items]
+		entries += [_entry(it, set()) for it in _excel_only_items()]
 		vocab = sorted({t for e in entries for t in e.tokens if t.isalpha() and len(t) >= 4})
 		frappe.local.cvs_item_index = (entries, vocab)
 	return frappe.local.cvs_item_index
@@ -242,7 +306,9 @@ def find_item(item_code):
 	if not code:
 		return None
 	item = frappe.db.get_value("Item", code, _item_fields(), as_dict=True)
-	return item if item and not item.disabled else None
+	if item:
+		return item if not item.disabled else None
+	return _excel_list()[0].get(code)  # on the Excel list but not in ERPNext (flagged in _result)
 
 
 def _find_alias(normalized):
@@ -253,7 +319,14 @@ def _find_alias(normalized):
 
 def _batch_item(batch_id):
 	batch = frappe.db.get_value("Batch", (batch_id or "").strip(), ["item", "disabled"], as_dict=True) if batch_id else None
-	return find_item(batch.item) if batch and not batch.disabled else None
+	if batch:
+		return find_item(batch.item) if not batch.disabled else None
+	return find_item(_excel_batch_item(batch_id))
+
+
+def _excel_batch_item(batch_id):
+	"""Item code the Excel list gives for a Batch that is not in ERPNext, else ""."""
+	return _excel_list()[1].get((batch_id or "").strip().upper(), "")
 
 
 def _resembles(normalized, entry):
@@ -306,6 +379,13 @@ def _result(item, status, confidence, notes, alternatives=()):
 		notes += " " + "; ".join(
 			f"{a.item_code} ({a.item_name})" + (f" [{why}]" if why else "") for a, why in alternatives[:NOTE_CANDIDATES]
 		)
+	if item and item.get("from_excel"):
+		notes += (
+			f" Item {item.item_code} is on the Excel item list but is not in ERPNext yet - create it in the Item "
+			"master before submitting."
+		)
+		if status in ("Exact Item Code", "High Confidence", "Batch Match"):
+			status, confidence = "Possible Match", min(confidence, 85)
 	return {
 		"item_code": item.item_code if item else "",
 		"item_name": item.item_name if item else "",
@@ -454,6 +534,10 @@ def match_row(item_code_on_document, description, uom="", batch_id=""):
 	batch_id = (batch_id or "").strip()
 	if batch_id:
 		batch_item_code = frappe.db.get_value("Batch", batch_id, "item")
+		excel_batch = False
+		if not batch_item_code and (batch_item_code := _excel_batch_item(batch_id)):
+			excel_batch = True
+			notes += f' Batch "{batch_id}" is on the Excel item list but is not in ERPNext yet.'
 		if not batch_item_code:
 			notes += f' Batch "{batch_id}" was not found. Please verify.'
 		elif not result["item_code"]:
@@ -461,10 +545,10 @@ def match_row(item_code_on_document, description, uom="", batch_id=""):
 		elif batch_item_code != result["item_code"]:
 			if f"Batch {batch_id} belongs to" not in notes:
 				notes += f' Batch "{batch_id}" belongs to Item {batch_item_code}, not this Item.'
-		else:
+		elif not excel_batch:
 			result["batch_no"] = batch_id
 
-	if result["item_code"] and uom:
+	if result["item_code"] and uom and frappe.db.exists("Item", result["item_code"]):
 		factor = conversion_factor(result["item_code"], uom, result["stock_uom"])
 		if factor is None:
 			notes += f' UOM "{uom}" has no conversion to Stock UOM {result["stock_uom"]} for this Item - add one on the Item, or correct the UOM.'
