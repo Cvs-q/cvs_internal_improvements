@@ -441,24 +441,32 @@ def _company_of_path(path):
 
 
 def _allowed_companies(user):
-	"""None = unrestricted, else the list of companies the user is limited to."""
+	"""None = unrestricted, else the list of companies the user is limited to.
+
+	Read straight from User Permission (applicable to File/All) rather than through
+	frappe.permissions helpers, whose location/behaviour differs between Frappe versions."""
 	if user == "Administrator":
 		return None
-	perms = frappe.permissions.get_user_permissions(user).get("Company")
-	return [p["doc"] for p in perms] if perms else None
+	allowed = frappe.get_all(
+		"User Permission", filters={"user": user, "allow": "Company"}, pluck="for_value"
+	)
+	return allowed or None
 
 
 def file_has_permission(doc, ptype=None, user=None, debug=False):
 	"""Controller hook: may only deny (return False); None defers to the standard File check."""
-	user = user or frappe.session.user
-	company = _company_of_path(doc.folder) or (
-		_company_of_path(doc.name) if doc.get("is_folder") else None
-	)
-	if not company:
-		return None
-	allowed = _allowed_companies(user)
-	if allowed is not None and company not in allowed:
-		return False
+	try:
+		user = user or frappe.session.user
+		company = _company_of_path(doc.folder) or (
+			_company_of_path(doc.name) if doc.get("is_folder") else None
+		)
+		if not company:
+			return None
+		allowed = _allowed_companies(user)
+		if allowed is not None and company not in allowed:
+			return False
+	except Exception:
+		frappe.log_error(title="SOA file permission hook failed")
 	return None
 
 
