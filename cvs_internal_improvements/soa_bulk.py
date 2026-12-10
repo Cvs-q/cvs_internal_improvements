@@ -454,20 +454,25 @@ def _allowed_companies(user):
 
 
 def file_has_permission(doc, ptype=None, user=None, debug=False):
-	"""Controller hook: may only deny (return False); None defers to the standard File check."""
+	"""Controller hook: deny other companies' SOA files, otherwise defer to Frappe's File check.
+
+	Must return a real bool: Frappe v16 treats a falsy return (including None) from a
+	has_permission hook as a denial, while v15 treated None as "no opinion". So when this rule
+	doesn't deny, it returns Frappe's own File permission result instead of None."""
+	from frappe.core.doctype.file.file import has_permission as core_file_permission
+
+	user = user or frappe.session.user
 	try:
-		user = user or frappe.session.user
 		company = _company_of_path(doc.folder) or (
 			_company_of_path(doc.name) if doc.get("is_folder") else None
 		)
-		if not company:
-			return None
-		allowed = _allowed_companies(user)
-		if allowed is not None and company not in allowed:
-			return False
+		if company:
+			allowed = _allowed_companies(user)
+			if allowed is not None and company not in allowed:
+				return False
 	except Exception:
 		frappe.log_error(title="SOA file permission hook failed")
-	return None
+	return bool(core_file_permission(doc, ptype=ptype, user=user, debug=debug))
 
 
 def file_permission_query_conditions(user=None):
