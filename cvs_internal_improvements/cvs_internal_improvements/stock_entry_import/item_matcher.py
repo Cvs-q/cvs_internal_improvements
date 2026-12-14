@@ -39,6 +39,7 @@ CLOSE_CANDIDATE_MARGIN = 8  # candidates this close to the top score are a tie
 SUGGESTIONS_KEPT = 10  # candidates offered first in the Item Code dropdown
 NOTE_CANDIDATES = 5  # candidates named in Match Notes
 TYPO_CUTOFF = 80  # similarity needed to fix a misread word (5+ letters) from the Item vocabulary
+SHORT_TYPO_CUTOFF = 70  # ...for a short (4-letter) word or a cut-short one such as "conn" for "corner"
 UOM_BONUS = 5  # +/- when the paper's UOM is / is not configured on the Item
 NUMBER_WEIGHT = 1.5  # scoring weights: a number or Brand matters more than a material/FR attribute,
 BRAND_WEIGHT = 1.5
@@ -322,7 +323,7 @@ def _excel_entries():
 				if record and record.disabled:
 					continue
 				entries.append(_entry(record or xl, alt_uoms[code], text=xl.item_name))
-		vocab = sorted({t for e in entries for t in e.tokens if t.isalpha() and len(t) >= 4})
+		vocab = _vocabulary(entries)
 		frappe.local.cvs_excel_entries = (entries, vocab)
 	return frappe.local.cvs_excel_entries
 
@@ -334,7 +335,7 @@ def _index():
 			"Item", filters={"disabled": 0, "is_stock_item": 1}, fields=_item_fields(), limit_page_length=0
 		)
 		entries = [_entry(it, alt_uoms[it.item_code]) for it in items]
-		vocab = sorted({t for e in entries for t in e.tokens if t.isalpha() and len(t) >= 4})
+		vocab = _vocabulary(entries)
 		frappe.local.cvs_item_index = (entries, vocab)
 	return frappe.local.cvs_item_index
 
@@ -456,14 +457,18 @@ def _result(item, status, confidence, notes, alternatives=()):
 		notes += " " + "; ".join(
 			f"{a.item_code} ({a.item_name})" + (f" [{why}]" if why else "") for a, why in alternatives[:NOTE_CANDIDATES]
 		)
+	excel_only = ""
 	if item and item.get("from_excel"):
-		notes += (
-			f" Item {item.item_code} is on the Excel item list but is not in ERPNext yet - create it in the Item "
-			"master before submitting."
+		# The right Item per the Excel list, but it does not exist in ERPNext: the Item Code link cannot hold it
+		# (saving would fail with "Could not find Item Code"), so it stays blank and the user is told why.
+		excel_only = f"{item.item_code} ({item.item_name})"
+		notes = (
+			f"ERROR: Item {excel_only} matches this row on the Excel item list, but it is NOT in ERPNext. "
+			"Create it in the Item master, then run Match Again or select it. " + notes
 		)
-		if status in ("Exact Item Code", "High Confidence", "Batch Match"):
-			status, confidence = "Possible Match", min(confidence, 85)
+		item, status = None, "No Match"
 	return {
+		"excel_only": excel_only,
 		"item_code": item.item_code if item else "",
 		"item_name": item.item_name if item else "",
 		"stock_uom": item.stock_uom if item else "",
@@ -474,19 +479,49 @@ def _result(item, status, confidence, notes, alternatives=()):
 	}
 
 
+def _hand_similarity(a, b, **kwargs):
+	"""How alike a (possibly misread or cut-short) handwritten word and a known word are. Also compares against
+	the start of the known word, so "conn" / "corn" find "corner"; a full-word match still scores higher."""
+	return max(fuzz.ratio(a, b), 0.97 * fuzz.ratio(a, b[: len(a)]))
+
+
+def _vocabulary(entries):
+	"""Words of the Items, most common first, so that among equally close words the usual one is chosen."""
+	counts = defaultdict(int)
+	for e in entries:
+		for t in e.tokens:
+			if t.isalpha() and len(t) >= 4:
+				counts[t] += 1
+	return sorted(counts, key=lambda w: (-counts[w], w))
+
+
+def common_words(limit=60):
+	"""The most used descriptive words on the Excel item list (corner, flange, pocket ...): a spelling guide
+	that is given to the AI so unclear handwriting is read as a real item word."""
+	entries, _ = _excel_entries()
+	return [w for w in _vocabulary(entries) if w not in _STOPWORDS and w not in _UNIT_WORDS][:limit]
+
+
 def _paper_weights(normalized, vocab, brands):
 	"""Token -> weight for the paper description, with misread words corrected from the Item vocabulary."""
-	known, weights = set(vocab), {}
+	known, weights, alts = set(vocab), {}, {}
 	brand_words = {w for b in brands for w in _TOKEN_RE.findall(b)}
 	for t in _tokens(_expand_shorthand(normalized)):
 		if t[0].isdigit():
 			weights[t] = NUMBER_WEIGHT
 			continue
-		if len(t) >= 5 and t not in known:
-			hit = process.extractOne(t, vocab, scorer=fuzz.ratio, score_cutoff=TYPO_CUTOFF)
-			t = hit[0] if hit else t
+		if len(t) >= 4 and t not in known:
+			hits = process.extract(
+				t, vocab, scorer=_hand_similarity, limit=4,
+				score_cutoff=TYPO_CUTOFF if len(t) >= 5 else SHORT_TYPO_CUTOFF,
+			)
+			if hits:
+				# Handwriting can be read more than one way ("conn": corner or connector?): the best reading
+				# counts, and any other close reading counts too, so the rest of the row decides.
+				alts[hits[0][0]] = {w for w, score, _ in hits[1:] if score >= hits[0][1] - 30}
+				t = hits[0][0]
 		weights[t] = 1.0 if t in _ATTRIBUTE_WORDS else BRAND_WEIGHT if t in brand_words else TYPE_WEIGHT
-	return weights
+	return weights, alts
 
 
 def _match_description(description, uom):
@@ -495,8 +530,8 @@ def _match_description(description, uom):
 	excel_entries, excel_vocab = _excel_entries()
 	db_entries, db_vocab = _index()
 	if excel_entries:
-		result = _match_entries(description, uom, excel_entries, sorted(set(excel_vocab) | set(db_vocab)))
-		if result["item_code"]:
+		result = _match_entries(description, uom, excel_entries, list(dict.fromkeys(excel_vocab + db_vocab)))
+		if result["item_code"] or result["excel_only"]:
 			result["match_notes"] += " Matched from the Excel item list."
 			return result
 	return _match_entries(description, uom, db_entries, db_vocab)
@@ -505,16 +540,16 @@ def _match_description(description, uom):
 def _match_entries(description, uom, entries, vocab):
 	normalized = normalize_description(description)
 	paper = _spec_tokens(description)
-	weights = _paper_weights(normalized, vocab, paper["brands"])
+	weights, alts = _paper_weights(normalized, vocab, paper["brands"])
 	total = sum(weights.values())
 	words = {t for t in weights if not t[0].isdigit()}
 	uom = (uom or "").strip().lower()
 
 	scored, rejected = [], []
 	for e in entries:
-		if not total or (words and not (words & e.tokens)):
+		if not total or (words and not any(t in e.tokens or alts.get(t, set()) & e.tokens for t in words)):
 			continue
-		score = 100 * sum(w for t, w in weights.items() if t in e.tokens) / total
+		score = 100 * sum(w for t, w in weights.items() if t in e.tokens or alts.get(t, set()) & e.tokens) / total
 		if uom:
 			score += UOM_BONUS if uom in e.uoms else -UOM_BONUS
 		reason = _contradiction(paper, e.spec)
@@ -631,7 +666,7 @@ def match_row(item_code_on_document, description, uom="", batch_id=""):
 			result["match_status"], result["match_confidence"] = "Possible Match", min(result["match_confidence"], 80)
 
 	printed = (item_code_on_document or "").strip()
-	if printed and printed != result["item_code"]:
+	if printed and printed != result["item_code"] and not result["excel_only"].startswith(printed + " "):
 		notes = f'Item Code "{printed}" on the document was not found. {notes}'
 
 	result["batch_no"] = ""

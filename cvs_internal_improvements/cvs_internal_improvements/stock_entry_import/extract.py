@@ -58,7 +58,7 @@ Each returned row:
   a long number such as "1626290063", or letters and digits). Never shorten, "fix" or reformat it; tell
   0/O and 1/I apart carefully. "" if that cell is empty.
 
-{brands}Skip header rows, totals and signature/footer rows (Requested by, Issued by, Entered by, Date Entered, STE Ref).
+{brands}{words}Skip header rows, totals and signature/footer rows (Requested by, Issued by, Entered by, Date Entered, STE Ref).
 
 {
   "posting_date": "",
@@ -194,7 +194,17 @@ def extract_document(file_url, setting_name):
 		+ ".\nIf a handwritten word clearly looks like one of these, write it with that spelling. "
 		"Never add a brand that is not written on the document.\n\n"
 	) if brands else ""
-	base_prompt = PROMPT.replace("{brands}", hint)
+	from cvs_internal_improvements.cvs_internal_improvements.stock_entry_import.item_matcher import common_words
+
+	words = common_words(80)
+	words_hint = (
+		"ITEM WORDS used on this company's item list (a spelling guide only): "
+		+ ", ".join(words)
+		+ ".\nHandwriting is often unclear. If a handwritten description word is unclear (e.g. \"conn\" or \"cormer\") "
+		"and one of these words is clearly what it is meant to be in context, write that word; otherwise copy the "
+		"letters as written. Never add words that are not written, and never replace a number.\n\n"
+	) if words else ""
+	base_prompt = PROMPT.replace("{brands}", hint).replace("{words}", words_hint)
 	prompt, last_error, output = base_prompt, "", ""
 	for attempt in range(1, MAX_ATTEMPTS + 1):
 		try:

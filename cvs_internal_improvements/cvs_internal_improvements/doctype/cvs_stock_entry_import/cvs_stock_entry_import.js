@@ -63,6 +63,7 @@ frappe.ui.form.on("CVS Stock Entry Import", {
 							indicator: "orange",
 						});
 					}
+					show_not_in_erp(message.not_in_erp);
 					if (message.batch_unmatched) {
 						frappe.msgprint({
 							title: __("Batch Not Found"),
@@ -136,6 +137,18 @@ function generate(frm, confirm_uncertain) {
 		});
 }
 
+function show_not_in_erp(items) {
+	if (!(items || []).length) return;
+	frappe.msgprint({
+		title: __("Item Not in ERPNext"),
+		message:
+			__("These items match the extracted description on the Excel item list, but they do not exist in ERPNext. Create them in the Item master, then click Match Again:") +
+			"<br><br>" +
+			items.map((i) => frappe.utils.escape_html(i)).join("<br>"),
+		indicator: "red",
+	});
+}
+
 function match_again(frm) {
 	save_if_needed(frm)
 		.then(() =>
@@ -148,6 +161,7 @@ function match_again(frm) {
 		)
 		.then(({ message }) => {
 			if (!message) return;
+			show_not_in_erp(message.not_in_erp);
 			frappe.show_alert({
 				message: message.needs_review
 					? __("{0} row(s) matched again, {1} need review.", [message.rows, message.needs_review])

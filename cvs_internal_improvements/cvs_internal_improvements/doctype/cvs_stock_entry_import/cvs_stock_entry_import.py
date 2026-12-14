@@ -33,11 +33,14 @@ class CVSStockEntryImport(Document):
 		self.extracted_opr = data["opr_number"]
 		self.opr_number = _resolve_opr(data["opr_number"], self.posting_date)
 		self.set("items", [])
+		not_in_erp = []
 		for row in data["items"]:
 			# Link fields reject text that isn't a UOM record, which would lose the whole extraction.
 			# Keep what the paper says in extracted_uom and leave the UOM for the user to pick.
 			uom = item_matcher.item_uom(row["uom"]) if row["uom"] and frappe.db.exists("UOM", row["uom"]) else ""
 			match = item_matcher.match_row(row["item_code_on_document"], row["description"], uom, row["batch_id"])
+			if excel_only := match.pop("excel_only"):
+				not_in_erp.append(excel_only)
 			notes = [match["match_notes"]]
 			if row["uom"] and not uom:
 				notes.append(_('UOM "{0}" on the document is not a UOM in ERPNext - please select the UOM.').format(row["uom"]))
@@ -62,6 +65,7 @@ class CVSStockEntryImport(Document):
 			"needs_review": sum(1 for r in self.items if r.match_status in REVIEW_STATUSES),
 			"opr_not_found": data["opr_number"] if data["opr_number"] and not self.opr_number else "",
 			"batch_unmatched": sum(1 for r in self.items if r.extracted_batch_id and not r.batch_no),
+			"not_in_erp": sorted(set(not_in_erp)),
 			"date_unreadable": bool(data["posting_date"] and not self.posting_date),
 		}
 
@@ -76,19 +80,23 @@ class CVSStockEntryImport(Document):
 		if self.generated_stock_entry and frappe.db.get_value("Stock Entry", self.generated_stock_entry, "docstatus") != 2:
 			frappe.throw(_("A Stock Entry has already been generated from this document."))
 
-		rematched = 0
+		rematched, not_in_erp = 0, []
 		for row in self.items:
 			if row.match_status == "Manual Selection":
 				continue
-			row.update(item_matcher.match_row(
+			match = item_matcher.match_row(
 				row.extracted_item_code, row.original_description, row.uom or row.extracted_uom,
 				row.batch_no or row.extracted_batch_id,
-			))
+			)
+			if excel_only := match.pop("excel_only"):
+				not_in_erp.append(excel_only)
+			row.update(match)
 			rematched += 1
 		self.save()
 
 		return {
 			"rows": rematched,
+			"not_in_erp": sorted(set(not_in_erp)),
 			"needs_review": sum(1 for r in self.items if r.match_status in REVIEW_STATUSES),
 		}
 
