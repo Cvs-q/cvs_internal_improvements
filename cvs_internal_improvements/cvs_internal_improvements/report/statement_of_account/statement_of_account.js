@@ -258,3 +258,68 @@ erpnext.utils.add_dimensions("Statement of Account", 5);
 		frappe.render_pdf(html, print_settings);
 	};
 })();
+
+// Frappe v16 replaced the Print/PDF settings dialog with a full "report-print" page that has its
+// own sidebar (Orientation, Include filters, Pick columns). That page never calls
+// frappe.ui.get_print_settings, so the wrapper above doesn't reach it. This does the same for it:
+// when the page shows Statement of Account it defaults to Portrait, turns the two checkboxes off
+// and hides them; any other report is restored untouched. On older Frappe versions the page
+// class never exists, so this block is inert.
+(function () {
+	const REPORT = "Statement of Account";
+	const HIDDEN = ["include_filters_field", "pick_columns_field"];
+
+	function patch(View) {
+		if (!View || View.prototype.__statement_of_account_patched) return;
+		View.prototype.__statement_of_account_patched = true;
+
+		const original_show = View.prototype.show;
+		const original_refresh = View.prototype.refresh;
+
+		function apply(view, is_soa) {
+			if (!view.orientation_field) return;
+			HIDDEN.forEach((key) => {
+				view[key]?.$wrapper?.css("display", is_soa ? "none" : "");
+			});
+		}
+
+		View.prototype.show = function (report_name) {
+			const is_soa = report_name === REPORT;
+			if (this.orientation_field) {
+				if (is_soa) {
+					this.orientation_set_by_user = true;
+					this.orientation_field.set_input("Portrait");
+					HIDDEN.forEach((key) => this[key]?.set_input(0));
+				} else if (this.__soa_applied) {
+					this.orientation_set_by_user = false;
+					this.include_filters_field?.set_input(1);
+				}
+				this.__soa_applied = is_soa;
+			}
+			this.__soa_active = is_soa;
+			apply(this, is_soa);
+			return original_show.apply(this, arguments);
+		};
+
+		View.prototype.refresh = async function () {
+			const result = await original_refresh.apply(this, arguments);
+			apply(this, this.__soa_active);
+			return result;
+		};
+	}
+
+	// The page's script loads lazily on first visit, after this file, so patch on assignment.
+	if (frappe.views.ReportPrintView) {
+		patch(frappe.views.ReportPrintView);
+	} else {
+		let view_class;
+		Object.defineProperty(frappe.views, "ReportPrintView", {
+			configurable: true,
+			get: () => view_class,
+			set: (value) => {
+				view_class = value;
+				patch(value);
+			},
+		});
+	}
+})();
