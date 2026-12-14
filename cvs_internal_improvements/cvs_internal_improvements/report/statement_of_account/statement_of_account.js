@@ -284,21 +284,22 @@ erpnext.utils.add_dimensions("Statement of Account", 5);
 		}
 
 		View.prototype.show = function (report_name) {
-			const is_soa = report_name === REPORT;
-			if (this.orientation_field) {
-				if (is_soa) {
-					this.orientation_set_by_user = true;
-					this.orientation_field.set_input("Portrait");
-					HIDDEN.forEach((key) => this[key]?.set_input(0));
-				} else if (this.__soa_applied) {
-					this.orientation_set_by_user = false;
-					this.include_filters_field?.set_input(1);
-				}
-				this.__soa_applied = is_soa;
-			}
-			this.__soa_active = is_soa;
-			apply(this, is_soa);
+			this.__soa_active = report_name === REPORT;
 			return original_show.apply(this, arguments);
+		};
+
+		// The sidebar controls are built here (async), and show() calls refresh() only after it
+		// resolves - so the defaults are set in between, before the first render.
+		const original_setup_controls = View.prototype.setup_controls;
+		View.prototype.setup_controls = async function () {
+			const result = await original_setup_controls.apply(this, arguments);
+			if (this.__soa_active) {
+				this.orientation_set_by_user = true;
+				this.orientation_field.set_input("Portrait");
+				HIDDEN.forEach((key) => this[key]?.set_input(0));
+			}
+			apply(this, this.__soa_active);
+			return result;
 		};
 
 		View.prototype.refresh = async function () {
