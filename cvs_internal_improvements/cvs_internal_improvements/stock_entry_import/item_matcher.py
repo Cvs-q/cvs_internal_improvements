@@ -14,12 +14,16 @@ Order of evidence:
    Saved aliases and Batch matches are re-checked against the printed description
    and flagged, never silently trusted, when they conflict.
 
-Items that exist only in the company's Excel item list (doc/Item List - Coils & Accessories.xlsx) and not
-yet in ERPNext are matched too, and so are that list's Batch -> Item pairs when a Batch is not in ERPNext.
-They are never trusted silently: the row is flagged so the Item can be created in ERPNext first.
+The company's Excel item list (newest "*Item List*.xlsx" in the app's doc folder; sheets Accessories and
+Coil) is the PRIORITY source: descriptions are matched against its item names first, and only when nothing on
+it fits against the whole Item master. Its Batch -> Item pairs are used when a Batch is not in ERPNext, and
+a Batch ID misread by a character or two (0/O, 1/I, 5/S, 8/B...) is resolved to the closest known Batch.
+Items that are only on the Excel list (not yet in ERPNext) are matched too, but never trusted silently: the row
+is flagged so the Item can be created in ERPNext first.
 Otherwise only Item Codes that exist (and are enabled) in Item are returned.
 """
 
+import glob
 import itertools
 import os
 import re
@@ -97,6 +101,17 @@ def normalize_description(text, keep_units=False):
 	t = re.sub(_NUM, lambda m: _num(m.group()), t)
 	t = re.sub(r"[,;]+", " ", t)
 	return re.sub(r"\s+", " ", t).strip()
+
+
+# Shop-floor shorthand written before a size: "PC 30" = pocket corner, "OC30" / "OF 40" = open corner / flange.
+# Applied to word comparison only (not to saved alias keys).
+_SHORTHAND = ((re.compile(r"\bpc\s?(?=\d)"), "pocket "), (re.compile(r"\b(?:oc|of)\s?(?=\d)"), "open "))
+
+
+def _expand_shorthand(normalized):
+	for pattern, word in _SHORTHAND:
+		normalized = pattern.sub(word, normalized)
+	return normalized
 
 
 def _stem(word):
@@ -217,28 +232,32 @@ def _candidate_text(item):
 	return " ".join(parts)
 
 
-def _entry(item, alt_uoms):
-	text = _candidate_text(item)
+def _entry(item, alt_uoms, text=None):
+	text = text or _candidate_text(item)
 	return frappe._dict(
 		item=item,
-		tokens=_tokens(normalize_description(text)),
+		tokens=_tokens(_expand_shorthand(normalize_description(text))),
 		spec=_spec_tokens(text, item.brand, explicit_sizes_only=True),
 		uoms=alt_uoms | {(item.stock_uom or "").lower()},
 	)
 
 
-EXCEL_ITEM_LIST = "Item List - Coils & Accessories.xlsx"
+EXCEL_PATTERN = "*Item List*.xlsx"
 _excel_cache = {}  # path -> (mtime, items, batches)
 
 
 def _excel_path():
-	return os.path.join(frappe.get_app_path("cvs_internal_improvements"), "..", "doc", EXCEL_ITEM_LIST)
+	"""The newest item list in the app's doc folder (so a revised file simply replaces the old one)."""
+	files = glob.glob(os.path.join(frappe.get_app_path("cvs_internal_improvements"), "..", "doc", EXCEL_PATTERN))
+	files = [f for f in files if not os.path.basename(f).startswith("~$")]  # skip Excel lock files
+	return max(files, key=os.path.getmtime) if files else ""
 
 
 def _excel_list():
 	"""(items, batches) from the Excel item list: {item_code: item}, {BATCH ID (upper case): item_code}.
+	Reads every sheet that has an "Item" column and an "Item Name" or "Description" column.
 	Empty when the file is missing or unreadable, so matching simply falls back to ERPNext alone."""
-	path = os.path.normpath(_excel_path())
+	path = os.path.normpath(_excel_path()) if _excel_path() else ""
 	try:
 		mtime = os.path.getmtime(path)
 	except OSError:
@@ -255,13 +274,14 @@ def _excel_list():
 		for ws in wb.worksheets:
 			rows = ws.iter_rows(values_only=True)
 			header = [str(c or "").strip().lower() for c in next(rows, [])]
-			col = {name: header.index(name) for name in ("item", "item name", "stock uom", "uom", "batch") if name in header}
-			if "item" not in col or "item name" not in col:
+			name_col = next((n for n in ("item name", "description") if n in header), None)
+			if "item" not in header or not name_col:
 				continue
+			col = {n: header.index(n) for n in ("item", name_col, "stock uom", "uom", "batch") if n in header}
 			for r in rows:
 				code = str(r[col["item"]]).strip() if r[col["item"]] is not None else ""
-				name = str(r[col["item name"]] or "").strip()
-				if not code or not name:
+				name = str(r[col[name_col]] or "").strip()
+				if not code or not name or code.lower() == "total":
 					continue
 				uom = next((str(r[col[k]]).strip() for k in ("stock uom", "uom") if k in col and r[col[k]]), "")
 				items.setdefault(code, frappe._dict(
@@ -277,25 +297,43 @@ def _excel_list():
 	return items, batches
 
 
-def _excel_only_items():
-	"""Excel items that are not in the ERPNext Item master at all."""
-	items, _ = _excel_list()
-	if not items:
-		return []
-	known = set(frappe.get_all("Item", pluck="name", limit_page_length=0))
-	return [it for code, it in items.items() if code not in known]
+def _alt_uoms():
+	alt_uoms = defaultdict(set)
+	for r in frappe.get_all("UOM Conversion Detail", filters={"parenttype": "Item"}, fields=["parent", "uom"], limit_page_length=0):
+		alt_uoms[r.parent].add((r.uom or "").lower())
+	return alt_uoms
+
+
+def _excel_entries():
+	"""Matching entries for the Excel list: (entries, vocab). The Excel name is what is compared (it is the
+	company's own wording); the returned Item is the ERPNext record when there is one, else the Excel row.
+	Items disabled in ERPNext are left out."""
+	if not hasattr(frappe.local, "cvs_excel_entries"):
+		items, _ = _excel_list()
+		entries = []
+		if items:
+			db = {
+				r.item_code: r
+				for r in frappe.get_all("Item", filters={"name": ["in", list(items)]}, fields=_item_fields(), limit_page_length=0)
+			}
+			alt_uoms = _alt_uoms()
+			for code, xl in items.items():
+				record = db.get(code)
+				if record and record.disabled:
+					continue
+				entries.append(_entry(record or xl, alt_uoms[code], text=xl.item_name))
+		vocab = sorted({t for e in entries for t in e.tokens if t.isalpha() and len(t) >= 4})
+		frappe.local.cvs_excel_entries = (entries, vocab)
+	return frappe.local.cvs_excel_entries
 
 
 def _index():
 	if not hasattr(frappe.local, "cvs_item_index"):
-		alt_uoms = defaultdict(set)
-		for r in frappe.get_all("UOM Conversion Detail", filters={"parenttype": "Item"}, fields=["parent", "uom"], limit_page_length=0):
-			alt_uoms[r.parent].add((r.uom or "").lower())
+		alt_uoms = _alt_uoms()
 		items = frappe.get_all(
 			"Item", filters={"disabled": 0, "is_stock_item": 1}, fields=_item_fields(), limit_page_length=0
 		)
 		entries = [_entry(it, alt_uoms[it.item_code]) for it in items]
-		entries += [_entry(it, set()) for it in _excel_only_items()]
 		vocab = sorted({t for e in entries for t in e.tokens if t.isalpha() and len(t) >= 4})
 		frappe.local.cvs_item_index = (entries, vocab)
 	return frappe.local.cvs_item_index
@@ -329,10 +367,49 @@ def _excel_batch_item(batch_id):
 	return _excel_list()[1].get((batch_id or "").strip().upper(), "")
 
 
+# Characters handwriting confuses: compared as the same when looking for a Batch ID that was misread.
+_CONFUSABLE = str.maketrans("OQILSBZ", "0011582")
+
+
+def _canon_batch(batch_id):
+	return re.sub(r"[^A-Z0-9]", "", (batch_id or "").upper()).translate(_CONFUSABLE)
+
+
+def _known_batches():
+	"""({UPPER ID: name to use}, {look-alike key: {UPPER IDs}}) over ERPNext Batches and the Excel list."""
+	if not hasattr(frappe.local, "cvs_known_batches"):
+		names = {n.upper(): n for n in frappe.get_all("Batch", filters={"disabled": 0}, pluck="name", limit_page_length=0)}
+		for upper in _excel_list()[1]:
+			names.setdefault(upper, upper)
+		by_canon = defaultdict(set)
+		for upper in names:
+			by_canon[_canon_batch(upper)].add(upper)
+		frappe.local.cvs_known_batches = (names, by_canon)
+	return frappe.local.cvs_known_batches
+
+
+def _resolve_batch(batch_id):
+	"""(batch id to use, whether it was corrected). A Batch ID that exists is kept as is. One that doesn't
+	(handwriting: 0/O, 1/I, 5/S, 8/B ...) is replaced by the known Batch it is unmistakably meant to be:
+	the same once look-alike characters are ignored, or a single very close one. Ambiguous -> unchanged."""
+	batch_id = (batch_id or "").strip()
+	if not batch_id or frappe.db.exists("Batch", batch_id) or batch_id.upper() in _excel_list()[1]:
+		return batch_id, False
+	names, by_canon = _known_batches()
+	key = _canon_batch(batch_id)
+	if len(by_canon.get(key, ())) == 1:
+		return names[next(iter(by_canon[key]))], True
+	if len(key) >= 6:
+		hits = process.extract(key, list(by_canon), scorer=fuzz.ratio, score_cutoff=90, limit=2)
+		if hits and (len(hits) == 1 or hits[0][1] - hits[1][1] >= 4) and len(by_canon[hits[0][0]]) == 1:
+			return names[next(iter(by_canon[hits[0][0]]))], True
+	return batch_id, False
+
+
 def _resembles(normalized, entry):
 	"""Whether the description names the same kind of thing as the Item: a type word in common (e.g. flange,
 	coil), allowing for a misread word. Attribute words like GI/FR don't count; no type word at all is neutral."""
-	words = {t for t in _tokens(normalized) if t.isalpha() and t not in _ATTRIBUTE_WORDS}
+	words = {t for t in _tokens(_expand_shorthand(normalized)) if t.isalpha() and t not in _ATTRIBUTE_WORDS}
 	if not words:
 		return True
 	names = {t for t in entry.tokens if t.isalpha()}
@@ -401,7 +478,7 @@ def _paper_weights(normalized, vocab, brands):
 	"""Token -> weight for the paper description, with misread words corrected from the Item vocabulary."""
 	known, weights = set(vocab), {}
 	brand_words = {w for b in brands for w in _TOKEN_RE.findall(b)}
-	for t in _tokens(normalized):
+	for t in _tokens(_expand_shorthand(normalized)):
 		if t[0].isdigit():
 			weights[t] = NUMBER_WEIGHT
 			continue
@@ -413,22 +490,20 @@ def _paper_weights(normalized, vocab, brands):
 
 
 def _match_description(description, uom):
-	"""The Excel item list has priority: it is searched first, and the whole Item master only when nothing
-	on that list fits."""
-	excel_codes = set(_excel_list()[0])
-	if excel_codes:
-		result = _match_entries(description, uom, excel_codes)
+	"""The Excel item list has priority: its (company-worded) item names are searched first, and the whole
+	Item master only when nothing on that list fits."""
+	excel_entries, excel_vocab = _excel_entries()
+	db_entries, db_vocab = _index()
+	if excel_entries:
+		result = _match_entries(description, uom, excel_entries, sorted(set(excel_vocab) | set(db_vocab)))
 		if result["item_code"]:
 			result["match_notes"] += " Matched from the Excel item list."
 			return result
-	return _match_entries(description, uom, None)
+	return _match_entries(description, uom, db_entries, db_vocab)
 
 
-def _match_entries(description, uom, only_codes):
+def _match_entries(description, uom, entries, vocab):
 	normalized = normalize_description(description)
-	entries, vocab = _index()
-	if only_codes is not None:
-		entries = [e for e in entries if e.item.item_code in only_codes]
 	paper = _spec_tokens(description)
 	weights = _paper_weights(normalized, vocab, paper["brands"])
 	total = sum(weights.values())
@@ -546,8 +621,14 @@ def _match(item_code, description, uom, batch_id):
 
 def match_row(item_code_on_document, description, uom="", batch_id=""):
 	"""Match one extracted row. Returns the Item (if any), status, notes, suggestions and a usable Batch."""
+	raw_batch = (batch_id or "").strip()
+	batch_id, batch_corrected = _resolve_batch(raw_batch)
 	result = _match(item_code_on_document, description, uom, batch_id)
 	notes = result["match_notes"]
+	if batch_corrected:
+		notes += f' Batch "{raw_batch}" does not exist; the closest known Batch "{batch_id}" was used. Please verify.'
+		if result["match_status"] == "Batch Match":
+			result["match_status"], result["match_confidence"] = "Possible Match", min(result["match_confidence"], 80)
 
 	printed = (item_code_on_document or "").strip()
 	if printed and printed != result["item_code"]:

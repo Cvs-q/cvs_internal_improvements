@@ -55,6 +55,7 @@ class MatcherCase(FrappeTestCase):
 		self.addCleanup(lambda: delattr(frappe.local, "cvs_brand_re"))
 		with ExitStack() as stack:
 			stack.enter_context(patch.object(m, "_index", return_value=(entries, vocab)))
+			stack.enter_context(patch.object(m, "_excel_entries", return_value=([], [])))
 			stack.enter_context(patch.object(m, "find_item", return_value=None))
 			stack.enter_context(patch.object(m, "_find_alias", side_effect=lambda n: self.aliases.get(n)))
 			stack.enter_context(patch.object(m, "_batch_item", side_effect=lambda b: self.batches.get(b)))
